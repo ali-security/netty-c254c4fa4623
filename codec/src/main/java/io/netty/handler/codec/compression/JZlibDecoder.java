@@ -26,8 +26,10 @@ import java.util.List;
 
 public class JZlibDecoder extends ZlibDecoder {
 
+    private static final int MIN_OUTPUT_BUFFER_SIZE = 512;
     private final Inflater z = new Inflater();
     private byte[] dictionary;
+    private boolean needsRead;
     private volatile boolean finished;
 
     /**
@@ -125,6 +127,7 @@ public class JZlibDecoder extends ZlibDecoder {
 
     @Override
     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+        needsRead = true;
         if (finished) {
             // Skip data received after finished.
             in.skipBytes(in.readableBytes());
@@ -155,7 +158,8 @@ public class JZlibDecoder extends ZlibDecoder {
 
             try {
                 loop: for (;;) {
-                    decompressed = prepareDecompressBuffer(ctx, decompressed, z.avail_in << 1);
+                    decompressed = prepareDecompressBuffer(
+                            ctx, decompressed, Math.max(z.avail_in << 1, MIN_OUTPUT_BUFFER_SIZE));
                     z.avail_out = decompressed.writableBytes();
                     z.next_out = decompressed.array();
                     z.next_out_index = decompressed.arrayOffset() + decompressed.writerIndex();
@@ -166,6 +170,14 @@ public class JZlibDecoder extends ZlibDecoder {
                     int outputLength = z.next_out_index - oldNextOutIndex;
                     if (outputLength > 0) {
                         decompressed.writerIndex(decompressed.writerIndex() + outputLength);
+                        if (maxAllocation == 0) {
+                            // If we don't limit the maximum allocations we should just
+                            // forward the buffer directly.
+                            ByteBuf buffer = decompressed;
+                            decompressed = null;
+                            needsRead = false;
+                            ctx.fireChannelRead(buffer);
+                        }
                     }
 
                     switch (resultCode) {
@@ -196,10 +208,13 @@ public class JZlibDecoder extends ZlibDecoder {
                 }
             } finally {
                 in.skipBytes(z.next_in_index - oldNextInIndex);
-                if (decompressed.isReadable()) {
-                    out.add(decompressed);
-                } else {
-                    decompressed.release();
+                if (decompressed != null) {
+                    if (decompressed.isReadable()) {
+                        needsRead = false;
+                        ctx.fireChannelRead(decompressed);
+                    } else {
+                        decompressed.release();
+                    }
                 }
             }
         } finally {
@@ -210,6 +225,17 @@ public class JZlibDecoder extends ZlibDecoder {
             z.next_in = null;
             z.next_out = null;
         }
+    }
+
+    @Override
+    public void channelReadComplete(ChannelHandlerContext ctx) throws Exception {
+        // Discard bytes of the cumulation buffer if needed.
+        discardSomeReadBytes();
+
+        if (needsRead && !ctx.channel().config().isAutoRead()) {
+            ctx.read();
+        }
+        ctx.fireChannelReadComplete();
     }
 
     @Override

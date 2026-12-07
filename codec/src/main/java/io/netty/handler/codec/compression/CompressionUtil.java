@@ -21,6 +21,8 @@ import java.nio.ByteBuffer;
 
 final class CompressionUtil {
 
+    static final int DEFAULT_MAX_FORWARD_BYTES = 64 * 1024;
+
     private CompressionUtil() { }
 
     static void checkChecksum(ByteBufChecksum checksum, ByteBuf uncompressed, int currentChecksum) {
